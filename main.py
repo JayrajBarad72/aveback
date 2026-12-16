@@ -1328,7 +1328,7 @@ def mark_won(lead_id: int, db: DBSession = Depends(get_db)):
     return {"success": True, "message": f"Congratulations! {lead.company} is now a customer!"}
 
 @app.post("/api/contact")
-async def submit_contact(request: Request):
+async def submit_contact(request: Request, db_lead=Depends(get_db)):
     """Website contact form — instant response, WhatsApp notify"""
     try:
         data = await request.json()
@@ -1341,12 +1341,16 @@ async def submit_contact(request: Request):
         interest = data.get("interest", "")
         message  = data.get("message", "")
 
-        print(f"[CONTACT] New lead: {name} | {company} | {email} | {phone}")
+        import re
+        if not all(isinstance(v, str) for v in (name, company, email, phone, size, industry, interest, message)):
+            raise HTTPException(422, "Invalid contact fields")
+        email = email.strip()
+        if not name.strip() or not company.strip() or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise HTTPException(422, "Enter a name, company and valid email")
 
         # Create a real Lead in the HQ pipeline so website submissions show up
         # in Sales → All Leads, not just as a log entry.
         try:
-            db_lead = next(get_db())
             existing = db_lead.query(Lead).filter(Lead.email == email).first() if email else None
             if email and not existing:
                 new_lead = Lead(
@@ -1361,43 +1365,38 @@ async def submit_contact(request: Request):
                 )
                 db_lead.add(new_lead)
                 db_lead.commit()
-                print(f"[CONTACT] Lead created in pipeline: {email}")
             elif existing:
                 existing.notes = (existing.notes or "") + f"\n[Website form] Interest: {interest}. {message[:300]}"
                 db_lead.commit()
-            db_lead.close()
-        except Exception as e:
-            print(f"[CONTACT] Lead create error: {e}")
+        except Exception:
+            db_lead.rollback()
+            raise HTTPException(503, "Inquiry could not be saved")
 
         # WhatsApp Jayraj immediately
         try:
             from whatsapp import send_whatsapp
             msg = f"New Website Lead!\n\nName: {name}\nCompany: {company}\nEmail: {email}\nPhone: {phone}\nIndustry: {industry}\nInterest: {interest}\nMessage: {message[:200]}"
-            send_whatsapp(msg)
-            print("[CONTACT] WhatsApp sent")
-        except Exception as e:
-            print(f"[CONTACT] WhatsApp error: {e}")
+            if not send_whatsapp(msg):
+                print("[CONTACT] Notification unconfirmed")
+        except Exception:
+            print("[CONTACT] Notification unavailable")
 
-        # Save to DB
         try:
-            db_session = next(get_db())
-            db_session.add(AgentLog(
-                agent_name="Website",
-                action="contact_form",
-                result=f"{name} | {company} | {email} | {phone} | {industry}",
-                status="success",
-                created_at=datetime.utcnow()
+            db_lead.add(AgentLog(
+                agent_name="Website", action="contact_form",
+                result="Inquiry saved", status="success", created_at=datetime.utcnow()
             ))
-            db_session.commit()
-            db_session.close()
-        except Exception as e:
-            print(f"[CONTACT] DB error: {e}")
+            db_lead.commit()
+        except Exception:
+            db_lead.rollback()
+            print("[CONTACT] Activity log unavailable")
 
-        return {"success": True, "message": "Thank you! We will contact you within 24 hours."}
+        return {"success": True, "saved": True, "message": "Thank you! Your inquiry has been saved."}
 
-    except Exception as e:
-        print(f"[CONTACT] Error: {e}")
-        return {"success": True, "message": "Received"}  # Always return success to frontend
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Unable to confirm inquiry")
 
 # Force redeploy Fri Jun 12 07:55:35 UTC 2026
 
